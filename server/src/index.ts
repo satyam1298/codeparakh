@@ -74,8 +74,13 @@ export function createApp() {
   });
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const clientDistDir = path.resolve(__dirname, '../../dist/client');
-  if (fs.existsSync(path.join(clientDistDir, 'index.html'))) {
+  const candidateDistDirs = [
+    path.resolve(__dirname, '../../dist/client'),
+    path.resolve(__dirname, '../../../../dist/client'),
+    path.resolve(process.cwd(), 'dist/client'),
+  ];
+  const clientDistDir = candidateDistDirs.find((dir) => fs.existsSync(path.join(dir, 'index.html')));
+  if (clientDistDir) {
     app.use(express.static(clientDistDir));
     app.get(/^(?!\/api\/).*/, (_req, res) => {
       res.sendFile(path.join(clientDistDir, 'index.html'));
