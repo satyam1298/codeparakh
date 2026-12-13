@@ -50,7 +50,7 @@ export function createApp() {
 
       const language: SupportedLanguage = body.language ?? 'auto';
       const requestedModel: GeminiModelId =
-        body.model && VALID_MODELS.has(body.model) ? body.model : 'gemini-3.8-flash';
+        body.model && VALID_MODELS.has(body.model) ? body.model : 'gemini-3.5-flash-lite';
       const headerKey = typeof req.headers['x-gemini-api-key'] === 'string'
         ? req.headers['x-gemini-api-key'].trim()
         : undefined;

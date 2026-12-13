@@ -18,6 +18,8 @@ interface ReportPanelProps {
   report: ReviewReport | null;
   originalCode: string;
   loading: boolean;
+  elapsedSec: number;
+  onCancelReview: () => void;
   error: string | null;
   onJumpToLine: (line: number) => void;
   onApplyFixed: (fixed: string) => void;
@@ -36,6 +38,8 @@ export function ReportPanel({
   report,
   originalCode,
   loading,
+  elapsedSec,
+  onCancelReview,
   error,
   onJumpToLine,
   onApplyFixed,
@@ -88,11 +92,14 @@ export function ReportPanel({
           <Sparkles size={26} className="spin" />
         </div>
         <div>
-          <h3 style={{ margin: '0 0 6px' }}>Analyzing your code…</h3>
+          <h3 style={{ margin: '0 0 6px' }}>Analyzing your code… ({elapsedSec}s)</h3>
           <p style={{ margin: 0, color: 'var(--text-muted)', maxWidth: 380 }}>
             Running local syntax/AST validation and Gemini deep review for bugs, security flaws, and main function logic.
           </p>
         </div>
+        <button type="button" className="btn btn-sm" onClick={onCancelReview}>
+          Cancel Review
+        </button>
       </div>
     );
   }

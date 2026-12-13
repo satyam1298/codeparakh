@@ -11,19 +11,19 @@ import { calculateHealthScore, type StaticAnalysisResult } from './staticAnalyze
 
 export const SUPPORTED_MODELS: { id: GeminiModelId; label: string; description: string }[] = [
   {
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash-Lite (Fast)',
+    description: 'Fastest code review & highest Free Tier quota (~1-3s)',
+  },
+  {
     id: 'gemini-3.8-flash',
     label: 'Gemini 3.8 Flash',
-    description: 'Fast, balanced code review and bug detection (recommended)',
+    description: 'Balanced reasoning for deeper bugs (20 req/day on Free Tier)',
   },
   {
     id: 'gemini-3.1-pro-preview',
     label: 'Gemini 3.1 Pro',
-    description: 'Deepest reasoning for complex architecture, concurrency, and subtle flaws',
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash-Lite',
-    description: 'Ultra-fast, lightweight syntax and sanity checks',
+    description: 'Deepest reasoning for complex architecture and subtle concurrency flaws',
   },
 ];
 
@@ -216,6 +216,30 @@ export function mergeIssues(staticIssues: CodeIssue[], aiRawIssues: GeminiRawRev
   return merged;
 }
 
+function buildStaticOnlyReport(
+  code: string,
+  staticResult: StaticAnalysisResult,
+  verdict: string,
+  aiNotice: string,
+): ReviewReport {
+  const issues = [...staticResult.issues].sort(
+    (a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || a.line - b.line,
+  );
+  return {
+    detectedLanguage: staticResult.detectedLanguage,
+    healthScore: calculateHealthScore(issues),
+    verdict,
+    mode: 'static-only',
+    aiNotice,
+    metrics: staticResult.metrics,
+    issues,
+    mainFunction: staticResult.fallbackMainFunction,
+    fixedCode: code,
+    fixSummary: [],
+    reviewedAt: new Date().toISOString(),
+  };
+}
+
 export async function runHybridCodeReview(params: {
   code: string;
   filename?: string;
@@ -228,30 +252,16 @@ export async function runHybridCodeReview(params: {
   const resolvedKey = (apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
 
   if (staticOnly || !resolvedKey) {
-    const issues = [...staticResult.issues].sort(
-      (a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || a.line - b.line,
-    );
-    const healthScore = calculateHealthScore(issues);
+    const issueCount = staticResult.issues.length;
+    const verdict =
+      issueCount === 0
+        ? 'No static syntax errors detected. Run AI review for deep logic, bug, and security analysis.'
+        : `Detected ${issueCount} static issue${issueCount === 1 ? '' : 's'} (including syntax/structural checks).`;
     const aiNotice = staticOnly
       ? 'Static-only mode enabled: syntax, delimiter, and local AST rules ran without calling Gemini.'
       : 'GEMINI_API_KEY is not configured yet. Showing local static/AST analysis — add your key in Settings or .env to unlock full Gemini bug detection, main-function explanation, and auto-fix.';
 
-    return {
-      detectedLanguage: staticResult.detectedLanguage,
-      healthScore,
-      verdict:
-        issues.length === 0
-          ? 'No static syntax errors detected. Run AI review for deep logic, bug, and security analysis.'
-          : `Detected ${issues.length} static issue${issues.length === 1 ? '' : 's'} (including syntax/structural checks).`,
-      mode: 'static-only',
-      aiNotice,
-      metrics: staticResult.metrics,
-      issues,
-      mainFunction: staticResult.fallbackMainFunction,
-      fixedCode: code,
-      fixSummary: [],
-      reviewedAt: new Date().toISOString(),
-    };
+    return buildStaticOnlyReport(code, staticResult, verdict, aiNotice);
   }
 
   const client = new GoogleGenAI({ apiKey: resolvedKey });
@@ -290,24 +300,85 @@ Always cite exact 1-based line numbers matching the numbered listing. Be accurat
     .filter((line) => line !== null)
     .join('\n');
 
-  const interaction = await client.interactions.create({
-    model,
-    input: prompt,
-    system_instruction: systemInstruction,
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: REVIEW_RESPONSE_SCHEMA,
-    },
-  });
+  const callModel = async (targetModel: GeminiModelId) => {
+    const interaction = await client.interactions.create(
+      {
+        model: targetModel,
+        input: prompt,
+        system_instruction: systemInstruction,
+        store: false,
+        generation_config: {
+          thinking_level: targetModel === 'gemini-3.1-pro-preview' ? 'medium' : 'low',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: REVIEW_RESPONSE_SCHEMA,
+        },
+      },
+      {
+        timeout_ms: 22_000,
+        retries: { strategy: 'none' },
+      },
+    );
 
-  const outputText = interaction.output_text;
-  if (!outputText) {
-    throw new Error('Gemini returned an empty response.');
+    if (!interaction.output_text) {
+      throw new Error('Gemini returned an empty response.');
+    }
+    return parseReviewJson(interaction.output_text);
+  };
+
+  let activeModel: GeminiModelId = model;
+  let aiNotice: string | undefined;
+  let parsed: GeminiRawReview;
+
+  try {
+    parsed = await callModel(activeModel);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/api key|unauthorized|permission|401|403/i.test(msg)) {
+      throw err;
+    }
+
+    let fallbackErrorMsg = msg;
+    if (activeModel !== 'gemini-3.5-flash-lite') {
+      try {
+        activeModel = 'gemini-3.5-flash-lite';
+        parsed = await callModel(activeModel);
+        aiNotice = `${model} was rate-limited or timed out; completed review automatically using ${activeModel}.`;
+        const mergedIssues = mergeIssues(staticResult.issues, parsed.issues ?? [], totalLines);
+        return {
+          detectedLanguage: staticResult.detectedLanguage,
+          healthScore: calculateHealthScore(mergedIssues),
+          verdict: parsed.verdict || 'Code review completed.',
+          mode: 'hybrid',
+          modelUsed: activeModel,
+          aiNotice,
+          metrics: staticResult.metrics,
+          issues: mergedIssues,
+          mainFunction: parsed.mainFunction ?? staticResult.fallbackMainFunction,
+          fixedCode: parsed.fixedCode || code,
+          fixSummary: Array.isArray(parsed.fixSummary) ? parsed.fixSummary : [],
+          reviewedAt: new Date().toISOString(),
+        };
+      } catch (fallbackErr) {
+        fallbackErrorMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+      }
+    }
+
+    const issueCount = staticResult.issues.length;
+    const verdict =
+      issueCount === 0
+        ? 'AI rate limit/timeout reached; no static syntax errors detected.'
+        : `AI unavailable (${fallbackErrorMsg.slice(0, 90)}); showing ${issueCount} static issue${issueCount === 1 ? '' : 's'}.`;
+    return buildStaticOnlyReport(
+      code,
+      staticResult,
+      verdict,
+      `Gemini API temporarily unavailable (${fallbackErrorMsg}). Showing local static/AST results.`,
+    );
   }
 
-  const parsed = parseReviewJson(outputText);
   const mergedIssues = mergeIssues(staticResult.issues, parsed.issues ?? [], totalLines);
   const healthScore = calculateHealthScore(mergedIssues);
 
@@ -316,7 +387,8 @@ Always cite exact 1-based line numbers matching the numbered listing. Be accurat
     healthScore,
     verdict: parsed.verdict || 'Code review completed.',
     mode: 'hybrid',
-    modelUsed: model,
+    modelUsed: activeModel,
+    aiNotice,
     metrics: staticResult.metrics,
     issues: mergedIssues,
     mainFunction: parsed.mainFunction ?? staticResult.fallbackMainFunction,

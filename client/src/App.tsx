@@ -33,7 +33,7 @@ export function App() {
   const [code, setCode] = useState<string>('');
   const [language, setLanguage] = useState<SupportedLanguage>('auto');
   const [filename, setFilename] = useState<string>('snippet.ts');
-  const [model, setModel] = useState<GeminiModelId>('gemini-3.8-flash');
+  const [model, setModel] = useState<GeminiModelId>('gemini-3.5-flash-lite');
   const [staticOnly, setStaticOnly] = useState<boolean>(false);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -41,12 +41,14 @@ export function App() {
   const [report, setReport] = useState<ReviewReport | null>(null);
   const [reviewedSnapshot, setReviewedSnapshot] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [activeLine, setActiveLine] = useState<number | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [apiKey, setApiKey] = useState<string>(() => sessionStorage.getItem(SESSION_KEY_STORAGE) ?? '');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     fetch('/api/health')
@@ -96,11 +98,32 @@ export function App() {
     setActiveLine(null);
   };
 
+  useEffect(() => {
+    if (!loading) {
+      setElapsedSec(0);
+      return;
+    }
+    const timer = setInterval(() => setElapsedSec((s) => s + 1), 1000);
+    return () => clearInterval(timer);
+  }, [loading]);
+
+  const handleCancelReview = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setLoading(false);
+    setError('Code review canceled. You can switch to Gemini 3.5 Flash-Lite or enable Static Only.');
+  };
+
   const handleRunReview = async () => {
     if (!code.trim()) {
       setError('Enter or upload some source code before running a review.');
       return;
     }
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 35_000);
 
     setLoading(true);
     setError(null);
@@ -115,6 +138,7 @@ export function App() {
       const res = await fetch('/api/review', {
         method: 'POST',
         headers,
+        signal: controller.signal,
         body: JSON.stringify({
           code,
           language,
@@ -132,8 +156,16 @@ export function App() {
       setReviewedSnapshot(code);
       setReport(payload);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to run code review.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setError('Request timed out or was canceled. Try Gemini 3.5 Flash-Lite or Static Only.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to run code review.');
+      }
     } finally {
+      clearTimeout(timeoutId);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setLoading(false);
     }
   };
@@ -175,9 +207,9 @@ export function App() {
               disabled={staticOnly}
             >
               {(health?.supportedModels ?? [
+                { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Fast)', description: '' },
                 { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', description: '' },
                 { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro', description: '' },
-                { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite', description: '' },
               ]).map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}
@@ -317,6 +349,8 @@ export function App() {
             report={report}
             originalCode={reviewedSnapshot || code}
             loading={loading}
+            elapsedSec={elapsedSec}
+            onCancelReview={handleCancelReview}
             error={error}
             onJumpToLine={(line) => setActiveLine(line)}
             onApplyFixed={(fixed) => {
